@@ -34,12 +34,21 @@ func (s *Server) qpublisher(servicePath string, timeOrTrigger any, pubs func(*pr
 
 		pubs(req, nil)
 
+		// Snapshot the target quick addresses under s.mu: the clients map is
+		// inserted/deleted under the same lock (see publisher).
+		var qaddrs []*net.UDPAddr
+		s.mu.RLock()
 		for _, client := range s.clients {
 			if client.Subscribes[servicePath] && client.Authed {
-				//PUT URL into req otherwise client will not receive this publish
-				req.URL = []byte(servicePath)
-				go s.qsendMessage(req, client.QAddr)
+				qaddrs = append(qaddrs, client.QAddr)
 			}
+		}
+		s.mu.RUnlock()
+
+		for _, qaddr := range qaddrs {
+			//PUT URL into req otherwise client will not receive this publish
+			req.URL = []byte(servicePath)
+			go s.qsendMessage(req, qaddr)
 		}
 	}
 }

@@ -10,6 +10,48 @@ import (
 	"github.com/acoinfo/vsoa/protocol"
 )
 
+// publishHandler returns the registered handler for a published URL and
+// whether any entry matched. It reads SubscribeList under the client mutex so
+// it cannot race with Subscribe/UnSubscribe writing the map from user
+// goroutines (input and qinput dispatch publishes on their receive
+// goroutines). Matching strategies (same as before, in order): exact URL,
+// exact URL with a trailing slash, URL minus its trailing slash, then the
+// longest registered route ending in a slash that prefixes the URL.
+func (client *Client) publishHandler(url string) (func(*protocol.Message), bool) {
+	client.mutex.Lock()
+	defer client.mutex.Unlock()
+
+	if act, ok := client.SubscribeList[url]; ok {
+		return act, true
+	}
+	if act, ok := client.SubscribeList[url+"/"]; ok {
+		return act, true
+	}
+	if strings.HasSuffix(url, "/") {
+		if act, ok := client.SubscribeList[url[:len(url)-1]]; ok {
+			return act, true
+		}
+	}
+	routelen := 0
+	var saved func(*protocol.Message)
+	for route, actor := range client.SubscribeList {
+		// Find one handler and send
+		if strings.HasSuffix(route, "/") &&
+			strings.HasPrefix(url, route) {
+			if len(route) < routelen {
+				continue
+			} else {
+				routelen = len(route)
+				saved = actor
+			}
+		}
+	}
+	if saved != nil {
+		return saved, true
+	}
+	return nil, false
+}
+
 // Subscribe server URL;
 // inject onPublish callback to the URL with father URL
 func (client *Client) Subscribe(URL string, onPublish func(m *protocol.Message)) error {
@@ -17,10 +59,6 @@ func (client *Client) Subscribe(URL string, onPublish func(m *protocol.Message))
 	if !client.IsAuthed() {
 		err = ErrUnAuthed
 		return err
-	}
-
-	if client.SubscribeList == nil {
-		client.SubscribeList = make(map[string]func(*protocol.Message))
 	}
 
 	req := protocol.NewMessage()
@@ -32,6 +70,11 @@ func (client *Client) Subscribe(URL string, onPublish func(m *protocol.Message))
 	} else {
 		client.mutex.Lock()
 		defer client.mutex.Unlock()
+		// Create the map under the mutex as well: input/qinput read it under
+		// the same mutex.
+		if client.SubscribeList == nil {
+			client.SubscribeList = make(map[string]func(*protocol.Message))
+		}
 		if onPublish != nil {
 			client.SubscribeList[URL] = onPublish
 		} else {
@@ -55,21 +98,29 @@ func (client *Client) UnSubscribe(URL string) error {
 		log.Println(err)
 	}
 
-	if client.SubscribeList == nil {
+	// Read SubscribeList under the mutex (Delete may nil it concurrently,
+	// Subscribe writes it under the same mutex).
+	client.mutex.Lock()
+	noList := client.SubscribeList == nil
+	_, exact := client.SubscribeList[URL]
+	strippedRegistered := false
+	if !exact && strings.HasSuffix(URL, "/") {
+		strippedRegistered = client.SubscribeList[URL[:len(URL)-1]] != nil
+		if strippedRegistered {
+			delete(client.SubscribeList, URL[:len(URL)-1])
+		}
+	}
+	client.mutex.Unlock()
+
+	if noList {
 		// Already unSubscribe
 		return nil
 	}
-
-	if _, ok := client.SubscribeList[URL]; ok {
+	if exact {
 		client.mutex.Lock()
 		delete(client.SubscribeList, URL)
 		client.mutex.Unlock()
 	} else if strings.HasSuffix(URL, "/") {
-		if client.SubscribeList[URL[:len(URL)-1]] != nil {
-			client.mutex.Lock()
-			delete(client.SubscribeList, URL[:len(URL)-1])
-			client.mutex.Unlock()
-		}
 		// Already unSubscribe
 		return nil
 	}

@@ -24,8 +24,14 @@ func TestServeQuickListenerReturnsErrServerClosedOnClosedSocket(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)
+	var qln *net.UDPConn
 	for {
-		if s.qln != nil {
+		// Read s.qln under s.mu: serveQuickListener publishes it under the
+		// same lock.
+		s.mu.Lock()
+		qln = s.qln
+		s.mu.Unlock()
+		if qln != nil {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -35,7 +41,7 @@ func TestServeQuickListenerReturnsErrServerClosedOnClosedSocket(t *testing.T) {
 	}
 
 	s.isShutdown.Store(true)
-	if err := s.qln.Close(); err != nil {
+	if err := qln.Close(); err != nil {
 		t.Fatalf("close udp listener: %v", err)
 	}
 
