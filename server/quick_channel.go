@@ -17,20 +17,24 @@ import (
 // It takes an address string as a parameter and returns an error.
 func (s *Server) serveQuickListener(_ string) (err error) {
 	qAddrServer := (*net.UDPAddr)(s.ln.Addr().(*net.TCPAddr))
-	s.qln, err = net.ListenUDP("udp", qAddrServer)
+	qln, err := net.ListenUDP("udp", qAddrServer)
 	if err != nil {
 		return err
 	}
+	// Publish qln under s.mu: Server.Close reads it under the same lock.
+	s.mu.Lock()
+	s.qln = qln
+	s.mu.Unlock()
 	defer func() {
-		if s.qln != nil {
-			_ = s.qln.Close()
+		if qln != nil {
+			_ = qln.Close()
 		}
 	}()
 
 	buf := make([]byte, 1024)
 
 	for {
-		n, addr, err := s.qln.ReadFromUDP(buf)
+		n, addr, err := qln.ReadFromUDP(buf)
 		if err != nil {
 			if s.IsShutdown() || errors.Is(err, net.ErrClosed) ||
 				strings.Contains(err.Error(), "use of closed network connection") {

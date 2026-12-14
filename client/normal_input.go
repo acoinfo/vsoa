@@ -6,7 +6,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"strings"
 
 	"github.com/acoinfo/vsoa/protocol"
 )
@@ -24,43 +23,12 @@ func (client *Client) input() {
 
 		// This is for normal channel publish
 		if res.MessageType() == protocol.TypePublish {
-			if act, ok := client.SubscribeList[string(res.URL)]; ok {
+			if act, ok := client.publishHandler(string(res.URL)); ok {
 				if act != nil {
 					act(res)
 				}
 				client.regulatorUpdator(res)
 				continue
-			}
-			if act, ok := client.SubscribeList[string(res.URL)+"/"]; ok {
-				if act != nil {
-					act(res)
-				}
-				client.regulatorUpdator(res)
-				continue
-			}
-			if act, ok := client.SubscribeList[string(res.URL[:len(res.URL)-1])]; ok && strings.HasSuffix(string(res.URL), "/") {
-				if act != nil {
-					act(res)
-				}
-				client.regulatorUpdator(res)
-				continue
-			}
-			routelen := 0
-			savedAct := func(m *protocol.Message) {}
-			for route, actor := range client.SubscribeList {
-				// Find one handler and send
-				if strings.HasSuffix(route, "/") &&
-					strings.HasPrefix(string(res.URL), route) {
-					if len(route) < routelen {
-						continue
-					} else {
-						routelen = len(route)
-						savedAct = actor
-					}
-				}
-			}
-			if savedAct != nil {
-				savedAct(res)
 			}
 			client.regulatorUpdator(res)
 			continue
@@ -115,6 +83,12 @@ func (client *Client) input() {
 
 	err = client.Close()
 
+	// Snapshot closing/shutdown under the mutex: Close() may run concurrently
+	// from the user side and writes them under the same mutex.
+	client.mutex.Lock()
+	closing, shutdown := client.closing, client.shutdown
+	client.mutex.Unlock()
+
 	if e, ok := err.(*net.OpError); ok {
 		if e.Addr != nil || e.Err != nil {
 			err = fmt.Errorf("net.OpError: %s", e.Err.Error())
@@ -124,7 +98,7 @@ func (client *Client) input() {
 
 	}
 	if err == io.EOF {
-		if client.closing {
+		if closing {
 			err = ErrShutdown
 		} else {
 			// If server aggressive close the client conn.
@@ -138,7 +112,7 @@ func (client *Client) input() {
 		call.done()
 	}
 
-	if err != nil && !client.closing && !client.shutdown {
+	if err != nil && !closing && !shutdown {
 		log.Printf("VSOA: client protocol error: %v", err)
 		if client.option.AutoReconnect {
 			go client.reconnect()
