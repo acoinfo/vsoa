@@ -479,18 +479,22 @@ func (s *Server) processOneRequest(req *protocol.Message, conn net.Conn, ClientU
 		if req.IsRPC() {
 			if sh, ok := s.routeMap["RPC."+req.MessageRpcMethodText()+
 				"."+string(req.URL)]; ok {
+				// Set the default success status before invoking the handler,
+				// so a handler may override it with a non-success status.
+				res.SetStatusType(protocol.StatusSuccess)
 				if sh.handler != nil {
 					sh.handler(req, res)
 				}
-				res.SetStatusType(protocol.StatusSuccess)
 				goto SEND
 			}
 			if sh, ok := s.routeMap["RPC."+req.MessageRpcMethodText()+
 				"."+string(req.URL)+"/"]; ok {
+				// Set the default success status before invoking the handler,
+				// so a handler may override it with a non-success status.
+				res.SetStatusType(protocol.StatusSuccess)
 				if sh.handler != nil {
 					sh.handler(req, res)
 				}
-				res.SetStatusType(protocol.StatusSuccess)
 				goto SEND
 			}
 			// wdie check if any matches
@@ -500,10 +504,12 @@ func (s *Server) processOneRequest(req *protocol.Message, conn net.Conn, ClientU
 					strings.HasPrefix("RPC."+
 						req.MessageRpcMethodText()+
 						"."+string(req.URL), route) {
+					// Set the default success status before invoking the handler,
+					// so a handler may override it with a non-success status.
+					res.SetStatusType(protocol.StatusSuccess)
 					if sh.handler != nil {
 						sh.handler(req, res)
 					}
-					res.SetStatusType(protocol.StatusSuccess)
 					goto SEND
 				}
 			}
