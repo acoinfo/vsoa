@@ -177,6 +177,9 @@ func (s *Server) Serve(address string) (err error) {
 
 	s.address = address
 	s.mu.Lock()
+	// Set s.ln before starting serveQuickListener, which reads it. This
+	// removes a data race between the goroutine and serveListener.
+	s.ln = ln
 	s.doneChan = make(chan struct{})
 	s.mu.Unlock()
 	s.isStarted.Store(true)
@@ -192,6 +195,13 @@ func (s *Server) IsStarted() bool {
 	return s.isStarted.Load()
 }
 
+// doneChanLocked returns the current done channel under the server lock.
+func (s *Server) doneChanLocked() chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.doneChan
+}
+
 func (s *Server) Close() (err error) {
 	if !s.isStarted.Load() || s.IsShutdown() {
 		return nil
@@ -200,7 +210,16 @@ func (s *Server) Close() (err error) {
 	s.isShutdown.Store(true)
 	s.isStarted.Store(false)
 
+	// Snapshot the client ids under s.mu: serveListener inserts new clients
+	// under the same lock, so the unlocked range iteration below raced with
+	// it. closeConn re-checks the entry under the lock (idempotent).
+	s.mu.Lock()
+	cuids := make([]uint32, 0, len(s.clients))
 	for cuid := range s.clients {
+		cuids = append(cuids, cuid)
+	}
+	s.mu.Unlock()
+	for _, cuid := range cuids {
 		s.closeConn(cuid)
 	}
 
@@ -252,7 +271,7 @@ func (s *Server) IsSubscribed(servicePath string) bool {
 	defer s.mu.RUnlock()
 
 	for _, client := range s.clients {
-		if client.Active && client.Authed && s.isSubscribedToPath(client, servicePath) {
+		if client.Active && client.Authed && s.isSubscribedToPathLocked(client, servicePath) {
 			return true
 		}
 	}
@@ -265,16 +284,13 @@ func (s *Server) IsSubscribed(servicePath string) bool {
 func (s *Server) serveListener(ln net.Listener) error {
 	var tempDelay time.Duration
 
-	s.mu.Lock()
-	s.ln = ln
-	s.mu.Unlock()
-
+	// s.ln is set by Serve before this method (and serveQuickListener) starts.
 	for {
 		conn, e := s.ln.Accept()
 		if e != nil {
 			if s.IsShutdown() {
-				if s.doneChan != nil {
-					<-s.doneChan
+				if done := s.doneChanLocked(); done != nil {
+					<-done
 				}
 				return ErrServerClosed
 			}
@@ -369,8 +385,8 @@ func (s *Server) serveConn(conn net.Conn, ClientUid uint32) {
 
 		// make sure all inflight requests are handled and all drained
 		if s.IsShutdown() {
-			if s.doneChan != nil {
-				<-s.doneChan
+			if done := s.doneChanLocked(); done != nil {
+				<-done
 			}
 		}
 	}()
@@ -419,7 +435,13 @@ func (s *Server) serveConn(conn net.Conn, ClientUid uint32) {
 		}
 
 		if !req.IsServInfo() {
-			if !s.clients[ClientUid].Active {
+			// Read the client entry under s.mu: Close/closeConn may delete it
+			// concurrently (and a deleted entry must not nil-panic here).
+			s.mu.Lock()
+			cl := s.clients[ClientUid]
+			active := cl != nil && cl.Active
+			s.mu.Unlock()
+			if !active {
 				// Close unauthed client
 				s.closeConn(ClientUid)
 				log.Printf("auth failed for conn %s: %v", conn.RemoteAddr().String(), protocol.StatusText(protocol.StatusPassword))

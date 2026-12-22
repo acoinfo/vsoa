@@ -52,16 +52,26 @@ func (s *Server) publisher(servicePath string, timeOrTrigger any, pubs func(*pro
 
 		pubs(req, nil)
 
+		// Snapshot the target connections under s.mu: serveListener inserts
+		// clients and Close/closeConn delete them under the same lock, so the
+		// previous unlocked map iteration raced with both.
+		var conns []net.Conn
+		s.mu.RLock()
 		for _, c := range s.clients {
-			if s.isSubscribedToPath(c, servicePath) && c.Authed {
-				wg.Add(1)
-				go func(c *client) {
-					defer wg.Done()
-					reqCopy := *req // Aviod change req object at the same time.
-					reqCopy.URL = []byte(servicePath)
-					s.sendMessageWithContext(ctx, &reqCopy, c.Conn, timeout)
-				}(c)
+			if s.isSubscribedToPathLocked(c, servicePath) && c.Authed {
+				conns = append(conns, c.Conn)
 			}
+		}
+		s.mu.RUnlock()
+
+		for _, conn := range conns {
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				reqCopy := *req // Aviod change req object at the same time.
+				reqCopy.URL = []byte(servicePath)
+				s.sendMessageWithContext(ctx, &reqCopy, conn, timeout)
+			}(conn)
 		}
 
 		done := make(chan struct{})
@@ -84,7 +94,12 @@ func (s *Server) publisher(servicePath string, timeOrTrigger any, pubs func(*pro
 func (s *Server) isSubscribedToPath(c *client, servicePath string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.isSubscribedToPathLocked(c, servicePath)
+}
 
+// isSubscribedToPathLocked is isSubscribedToPath without taking s.mu; callers
+// must already hold at least a read lock.
+func (s *Server) isSubscribedToPathLocked(c *client, servicePath string) bool {
 	// Normalize the service path (remove leading/trailing slashes)
 	normServicePath := strings.Trim(servicePath, "/")
 

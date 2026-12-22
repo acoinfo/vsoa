@@ -1,8 +1,6 @@
 package client
 
 import (
-	"strings"
-
 	"github.com/acoinfo/vsoa/protocol"
 )
 
@@ -20,43 +18,12 @@ func (client *Client) qinput() {
 
 		switch {
 		case res.MessageType() == protocol.TypePublish:
-			if act, ok := client.SubscribeList[string(res.URL)]; ok {
+			if act, ok := client.publishHandler(string(res.URL)); ok {
 				if act != nil {
 					act(res)
 				}
 				client.regulatorUpdator(res)
 				continue
-			}
-			if act, ok := client.SubscribeList[string(res.URL)+"/"]; ok {
-				if act != nil {
-					act(res)
-				}
-				client.regulatorUpdator(res)
-				continue
-			}
-			if act, ok := client.SubscribeList[string(res.URL[:len(res.URL)-1])]; ok && strings.HasSuffix(string(res.URL), "/") {
-				if act != nil {
-					act(res)
-				}
-				client.regulatorUpdator(res)
-				continue
-			}
-			routelen := 0
-			savedAct := func(m *protocol.Message) {}
-			for route, actor := range client.SubscribeList {
-				// Find one handler and send
-				if strings.HasSuffix(route, "/") &&
-					strings.HasPrefix(string(res.URL), route) {
-					if len(route) < routelen {
-						continue
-					} else {
-						routelen = len(route)
-						savedAct = actor
-					}
-				}
-			}
-			if savedAct != nil {
-				savedAct(res)
 			}
 			client.regulatorUpdator(res)
 			continue
@@ -65,7 +32,15 @@ func (client *Client) qinput() {
 		}
 	}
 
-	if err != nil && !client.closing && !client.shutdown && client.option.AutoReconnect {
+	if err != nil && !client.isClosingOrShutdown() && client.option.AutoReconnect {
 		go client.reconnect()
 	}
+}
+
+// isClosingOrShutdown reads closing/shutdown under the client mutex, so it
+// cannot race with Close/Delete which write them under the same mutex.
+func (client *Client) isClosingOrShutdown() bool {
+	client.mutex.Lock()
+	defer client.mutex.Unlock()
+	return client.closing || client.shutdown
 }

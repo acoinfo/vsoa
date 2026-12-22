@@ -172,7 +172,9 @@ func (client *Client) sendNoop(call *Call) {
 	// no reply. call is complete.
 	defer call.done()
 
-	if client.shutdown || client.closing {
+	// Read closing/shutdown under the mutex: Close() writes them under the
+	// same mutex.
+	if client.isClosingOrShutdown() {
 		call.Error = ErrShutdown
 		return
 	}
