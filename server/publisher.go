@@ -1,171 +1,261 @@
 package server
 
 import (
-	"context"
+	"errors"
+	"io"
 	"log"
 	"net"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/acoinfo/vsoa/internal/subpath"
 	"github.com/acoinfo/vsoa/protocol"
 )
 
-// publisher is a method of the VsoaServer struct that sends a publish message to all active clients subscribed to a specific service path at the specified time interval.
-//
-// Parameters:
-// - servicePath: a string representing the service path to publish.
-// - timeDriction: a time.Duration value representing the time interval between each publish message.
-// - pubs: a function that takes two parameters: a pointer to a protocol.Message and a pointer to another protocol.Message. It is called to initialize the request message before publishing.
-func (s *Server) publisher(servicePath string, timeOrTrigger any, pubs func(*protocol.Message, *protocol.Message)) {
-	req := protocol.NewMessage()
-
-	var ticker *time.Ticker
-	isTrigger := false
-
-	switch v := timeOrTrigger.(type) {
-	case time.Duration:
-		ticker = time.NewTicker(v)
-		defer ticker.Stop()
-	case chan struct{}:
-		s.triggerChan[servicePath] = v
-		isTrigger = true
-	default:
-		panic("Invalid type for timeOrTrigger")
-	}
-
-	for {
-		var wg sync.WaitGroup
-		var ctx context.Context
-		var cancel context.CancelFunc
-		var timeout time.Duration
-
-		if isTrigger {
-			<-s.triggerChan[servicePath]
-			timeout = time.Duration(len(s.clients)) * time.Millisecond
-			ctx, cancel = context.WithTimeout(context.Background(), timeout)
-		} else {
-			<-ticker.C
-			timeout = 4 * time.Duration(timeOrTrigger.(time.Duration)) / 5
-			ctx, cancel = context.WithTimeout(context.Background(), timeout)
-		}
-
-		pubs(req, nil)
-
-		// Snapshot the target connections under s.mu: serveListener inserts
-		// clients and Close/closeConn delete them under the same lock, so the
-		// previous unlocked map iteration raced with both.
-		var conns []net.Conn
-		s.mu.RLock()
-		for _, c := range s.clients {
-			if s.isSubscribedToPathLocked(c, servicePath) && c.Authed {
-				conns = append(conns, c.Conn)
-			}
-		}
-		s.mu.RUnlock()
-
-		for _, conn := range conns {
-			wg.Add(1)
-			go func(conn net.Conn) {
-				defer wg.Done()
-				reqCopy := *req // Aviod change req object at the same time.
-				reqCopy.URL = []byte(servicePath)
-				s.sendMessageWithContext(ctx, &reqCopy, conn, timeout)
-			}(conn)
-		}
-
-		done := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(done)
-		}()
-
-		select {
-		case <-done:
-			// All sends completed within the period
-		case <-ctx.Done():
-			// Timeout, 4/5 of the period elapsed
-		}
-
-		cancel()
-	}
+type publisher struct {
+	handler  Handler
+	interval time.Duration
+	external <-chan struct{}
+	raw      bool
+	quick    bool
+	trigger  chan struct{} // protected by routerMapMu
+	invoke   chan struct{} // serializes the same callback across Serve runs
 }
 
-func (s *Server) isSubscribedToPath(c *client, servicePath string) bool {
+func (s *Server) registerPublisher(path string, timeOrTrigger any, handler Handler, quick bool) error {
+	if handler == nil {
+		return ErrNilPublishHandler
+	}
+	path = normalizePublisherPath(path)
+	pub := &publisher{handler: handler, quick: quick, invoke: make(chan struct{}, 1)}
+	switch source := timeOrTrigger.(type) {
+	case time.Duration:
+		if source <= 0 {
+			return ErrWrongPublishTriger
+		}
+		pub.interval = source
+	case chan struct{}:
+		pub.raw = true
+		pub.external = source
+	default:
+		return ErrWrongPublishTriger
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.isSubscribedToPathLocked(c, servicePath)
+	s.routerMapMu.Lock()
+	defer s.routerMapMu.Unlock()
+	if s.publishers[path] != nil {
+		return ErrAlreadyRegistered
+	}
+	s.routeMap[subscriptionPrefix+path] = serverHandler{handler: handler}
+	s.publishers[path] = pub
+	if s.isStarted.Load() && !s.isShutdown.Load() {
+		s.startPublisher(path, pub, s.doneChan)
+	}
+	return nil
 }
 
-// isSubscribedToPathLocked is isSubscribedToPath without taking s.mu; callers
-// must already hold at least a read lock.
-func (s *Server) isSubscribedToPathLocked(c *client, servicePath string) bool {
-	// Normalize the service path (remove leading/trailing slashes)
-	normServicePath := strings.Trim(servicePath, "/")
+func normalizePublisherPath(path string) string {
+	if strings.HasPrefix(path, "/") {
+		return path
+	}
+	return "/" + path
+}
 
-	for subPath := range c.Subscribes {
-		// Normalize the subscribed path (remove leading/trailing slashes)
-		normSubPath := strings.Trim(subPath, "/")
+func (s *Server) TriggerPublisher(path string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.routerMapMu.RLock()
+	defer s.routerMapMu.RUnlock()
 
-		// Case 1: Exact match (e.g. sub /axis matches pub /axis)
-		if normSubPath == normServicePath {
-			return true
+	pub := s.publishers[normalizePublisherPath(path)]
+	switch {
+	case pub == nil:
+		return ErrNilPublishHandler
+	case !pub.raw:
+		return ErrNotRawPublishURL
+	case s.doneChan == nil || s.isShutdown.Load() || !s.isStarted.Load() || pub.trigger == nil:
+		return ErrServerClosed
+	}
+
+	select {
+	case pub.trigger <- struct{}{}:
+		return nil
+	default:
+		return ErrReqReachLimit
+	}
+}
+
+func (s *Server) startPublisher(path string, pub *publisher, done <-chan struct{}) {
+	var input chan struct{}
+	if pub.raw {
+		input = make(chan struct{}, 1)
+		pub.trigger = input
+	}
+	go s.runPublisher(path, pub, done, input)
+}
+
+func (s *Server) runPublisher(path string, pub *publisher, done <-chan struct{}, input chan struct{}) {
+	var ticks <-chan time.Time
+	if !pub.raw {
+		ticker := time.NewTicker(pub.interval)
+		defer ticker.Stop()
+		ticks = ticker.C
+	}
+
+	req := protocol.NewMessage()
+	for {
+		var deadline time.Time
+		select {
+		case <-done:
+			return
+		case tick := <-ticks:
+			deadline = tick.Add(pub.interval - pub.interval/5)
+		case <-input:
+		case _, ok := <-pub.external:
+			if !ok {
+				s.routerMapMu.Lock()
+				if pub.trigger == input {
+					pub.trigger = nil
+				}
+				s.routerMapMu.Unlock()
+				return
+			}
 		}
-
-		// Case 2: Root subscription (sub / or empty path matches everything)
-		if normSubPath == "" {
-			return true
+		select {
+		case <-done:
+			return
+		case pub.invoke <- struct{}{}:
 		}
+		select {
+		case <-done:
+			<-pub.invoke
+			return
+		default:
+		}
+		pub.handler(req, nil)
+		req.URL = []byte(path)
+		req.SetMessageType(protocol.TypePublish)
+		req.SetReply(false)
+		frame, err := req.Encode(protocol.QuickChannelFlag(pub.quick))
+		<-pub.invoke
+		if err != nil {
+			log.Printf("VSOA: encode publish %q: %v", path, err)
+			continue
+		}
+		now := time.Now()
+		if pub.raw {
+			deadline = now.Add(time.Second)
+		}
+		if s.writeTimeout > 0 && now.Add(s.writeTimeout).Before(deadline) {
+			deadline = now.Add(s.writeTimeout)
+		}
+		s.broadcast(path, frame, pub.quick, done, deadline)
+	}
+}
 
-		// Case 3: Prefix match with trailing slash in subscription
-		// (e.g. sub /axis/ matches pub /axis and /axis/...)
-		if strings.HasSuffix(subPath, "/") &&
-			strings.HasPrefix(normServicePath+"/", normSubPath+"/") {
+func (s *Server) broadcast(path string, frame []byte, quick bool, done <-chan struct{}, deadline time.Time) {
+	s.mu.RLock()
+	if s.doneChan != done || s.isShutdown.Load() {
+		s.mu.RUnlock()
+		return
+	}
+	udp := s.qln
+	var streams []net.Conn
+	var addrs []*net.UDPAddr
+	for _, cl := range s.clients {
+		if !cl.Authed || !cl.Active || !s.isSubscribedToPathLocked(cl, path) {
+			continue
+		}
+		if quick {
+			if cl.QAddr != nil {
+				addrs = append(addrs, cl.QAddr)
+			}
+		} else {
+			streams = append(streams, cl.Conn)
+		}
+	}
+	s.mu.RUnlock()
+
+	var sends sync.WaitGroup
+	for _, conn := range streams {
+		sends.Add(1)
+		go func() {
+			defer sends.Done()
+			if err := writeStream(conn, frame, deadline); err != nil {
+				log.Printf("VSOA: write publish %q: %v", path, err)
+			}
+		}()
+	}
+	if udp != nil {
+		for _, addr := range addrs {
+			if time.Now().After(deadline) {
+				log.Printf("VSOA: quick publish %q expired", path)
+				break
+			}
+			if _, err := udp.WriteToUDP(frame, addr); err != nil {
+				log.Printf("VSOA: write quick publish %q: %v", path, err)
+			}
+		}
+	}
+	sends.Wait()
+}
+
+// A connection serializes complete stream frames and the associated deadlines.
+type streamConn struct {
+	net.Conn
+	writers chan struct{}
+	closed  atomic.Bool
+}
+
+func (conn *streamConn) Close() error {
+	conn.closed.Store(true)
+	return conn.Conn.Close()
+}
+
+func writeStream(conn net.Conn, frame []byte, deadline time.Time) error {
+	if stream, ok := conn.(*streamConn); ok {
+		var timeout <-chan time.Time
+		if !deadline.IsZero() {
+			if !time.Now().Before(deadline) {
+				return os.ErrDeadlineExceeded
+			}
+			timer := time.NewTimer(time.Until(deadline))
+			defer timer.Stop()
+			timeout = timer.C
+		}
+		select {
+		case stream.writers <- struct{}{}:
+			defer func() { <-stream.writers }()
+		case <-timeout:
+			return os.ErrDeadlineExceeded
+		}
+	}
+	if !deadline.IsZero() && !time.Now().Before(deadline) {
+		return os.ErrDeadlineExceeded
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	n, err := conn.Write(frame)
+	if err == nil && n != len(frame) {
+		err = io.ErrShortWrite
+	}
+	if err != nil && (n != 0 || !errors.Is(err, os.ErrDeadlineExceeded)) {
+		_ = conn.Close()
+	}
+	return err
+}
+
+func (s *Server) isSubscribedToPathLocked(cl *client, path string) bool {
+	for sub := range cl.Subscribes {
+		if subpath.Matches(sub, path) {
 			return true
 		}
 	}
 	return false
-}
-
-// Normal channel Publish Message
-func (s *Server) sendMessageWithContext(ctx context.Context, req *protocol.Message, conn net.Conn, timeout time.Duration) {
-	select {
-	case <-ctx.Done():
-		// Context cancelled or timed out
-		return
-	default:
-		// Send the message
-		req.SetMessageType(protocol.TypePublish)
-
-		req.SetReply(false)
-
-		tmp, err := req.Encode(protocol.ChannelNormal)
-		if err != nil {
-			log.Panicln(err)
-			return
-		}
-
-		conn.SetWriteDeadline(time.Now().Add(timeout))
-
-		_, err = conn.Write(tmp)
-		protocol.PutData(&tmp)
-		if err != nil {
-			if strings.Contains(err.Error(), "broken pipe") ||
-				strings.Contains(err.Error(), "connection reset by peer") {
-				s.mu.RLock()
-				for uid, client := range s.clients {
-					if client.Conn == conn {
-						s.mu.RUnlock()
-						s.closeConn(uid)
-						return
-					}
-				}
-				s.mu.RUnlock()
-			}
-			log.Println("Error writing to connection:", err)
-			return
-		}
-
-		return
-	}
 }

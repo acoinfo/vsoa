@@ -230,7 +230,10 @@ func PutData(data *[]byte) {
 }
 
 func (m *Message) Decode(r io.Reader) error {
-	if _, err := io.ReadFull(r, m.Header[:]); err != nil || !m.Check() {
+	if _, err := io.ReadFull(r, m.Header[:]); err != nil {
+		return err
+	}
+	if !m.Check() {
 		return fmt.Errorf("invalid header")
 	}
 
@@ -265,7 +268,9 @@ func (m *Message) Decode(r io.Reader) error {
 	}
 
 	if pad > 0 {
-		io.CopyN(io.Discard, r, int64(pad))
+		if _, err := io.CopyN(io.Discard, r, int64(pad)); err != nil {
+			return err
+		}
 	}
 
 	return nil

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strings"
 	"time"
 
 	"github.com/acoinfo/vsoa/protocol"
@@ -22,18 +21,17 @@ type ServerStream struct {
 // It returns a pointer to a ServerStream object, ss, and an error object, err.
 func (s *Server) NewServerStream(res *protocol.Message) (ss *ServerStream, err error) {
 	var ln net.Listener
-	var n int
-
-	//We do this only for avoid mac & windows firewall blocking
-	if s != nil {
-		n = strings.LastIndexByte(s.address, ':')
-	} else {
+	if s == nil {
 		return nil, fmt.Errorf("nil server")
 	}
-
-	ip := s.address[:n]
-
-	ln, err = net.Listen("tcp", ip+":0")
+	s.mu.RLock()
+	address := s.address
+	s.mu.RUnlock()
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	ln, err = net.Listen("tcp", net.JoinHostPort(host, "0"))
 
 	if err != nil {
 		return nil, err

@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"strconv"
-	"strings"
 )
 
 // Client represents a VSOA client. (For NOW it's only RPC&ServInfo)
@@ -18,15 +17,20 @@ type ClientStream struct {
 }
 
 func (client *Client) NewClientStream(tunid uint16) (cs *ClientStream, err error) {
-	t := strconv.Itoa(int(tunid))
-	n := 0
-	if client != nil {
-		n = strings.LastIndexByte(client.addr, ':')
-	} else {
+	if client == nil {
 		return nil, fmt.Errorf("nil client")
 	}
-
-	address := client.addr[:n+1] + t
+	client.mutex.Lock()
+	current := client.current
+	client.mutex.Unlock()
+	if current == nil {
+		return nil, ErrUnAuthed
+	}
+	host, _, err := net.SplitHostPort(current.address)
+	if err != nil {
+		return nil, err
+	}
+	address := net.JoinHostPort(host, strconv.Itoa(int(tunid)))
 
 	var conn net.Conn
 

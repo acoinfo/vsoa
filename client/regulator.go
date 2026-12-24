@@ -7,141 +7,115 @@ import (
 	"github.com/acoinfo/vsoa/protocol"
 )
 
-type regulator struct {
-	interval time.Duration
-	stop     chan int
-}
-
 type clientSlot struct {
-	hasData bool
 	raw     *protocol.Message
+	conn    *connection
+	sub     *subscription
 	handler func(*protocol.Message)
 }
 
-func (client *Client) NoopPublish(m *protocol.Message) {}
+func (c *Client) NoopPublish(_ *protocol.Message) {}
 
-func (client *Client) Slot(URL string, onPublish func(m *protocol.Message)) error {
-	var err error = nil
-
-	if client.slotList == nil {
-		client.slotList = make(map[string](*clientSlot))
+func (c *Client) Slot(url string, onPublish func(*protocol.Message)) error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.deleted {
+		return ErrShutdown
 	}
-
-	client.mutex.Lock()
-	defer client.mutex.Unlock()
-
-	cs := new(clientSlot)
-	cs.hasData = false
-	if onPublish != nil {
-		cs.handler = onPublish
-	} else {
-		cs.handler = client.NoopPublish
+	if c.slotList == nil {
+		c.slotList = make(map[string]*clientSlot)
 	}
-
-	client.slotList[URL] = cs
-	return err
+	if onPublish == nil {
+		onPublish = c.NoopPublish
+	}
+	c.slotList[url] = &clientSlot{handler: onPublish}
+	return nil
 }
 
-// UnSubscribe server URL;
-// free callback to the URL with father URL
-func (client *Client) UnSlot(URL string) error {
-	var err error = nil
-	if !client.IsAuthed() {
-		err = ErrUnAuthed
-		return err
+func (c *Client) UnSlot(url string) error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.current == nil {
+		return ErrUnAuthed
 	}
+	c.removeSlotLocked(url)
+	return nil
+}
 
-	if client.slotList == nil {
-		// Already unSubscribe
-		return nil
-	}
-
-	if _, ok := client.slotList[URL]; ok {
-		client.mutex.Lock()
-		delete(client.slotList, URL)
-		client.mutex.Unlock()
-	} else if strings.HasSuffix(URL, "/") {
-		if client.slotList[URL[:len(URL)-1]] != nil {
-			client.mutex.Lock()
-			delete(client.slotList, URL[:len(URL)-1])
-			client.mutex.Unlock()
+func (c *Client) removeSlotLocked(url string) {
+	if _, ok := c.slotList[url]; !ok {
+		if route, ok := strings.CutSuffix(url, "/"); ok {
+			url = route
 		}
-		// Already unSubscribe
-		return nil
 	}
-
-	return err
+	delete(c.slotList, url)
 }
 
-func (client *Client) StartRegulator(interval time.Duration) error {
-	if interval < 1*time.Millisecond {
+func (c *Client) StartRegulator(interval time.Duration) error {
+	if interval < time.Millisecond {
 		return ErrRegulatorTooFast
 	}
-
-	client.regulator.interval = interval
-	ticker := time.NewTicker(interval)
-
-	client.mutex.Lock()
-	defer client.mutex.Unlock()
-	if client.hasRegulator {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.deleted {
+		return ErrShutdown
+	}
+	if c.regulator != nil {
 		return ErrStartRegulator
 	}
-	client.hasRegulator = true
-
-	client.regulator.stop = make(chan int)
-
+	stop := make(chan struct{})
+	c.regulator = stop
 	go func() {
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		defer close(client.regulator.stop)
 		for {
 			select {
 			case <-ticker.C:
-				client.regulatorHandler()
-			case <-client.regulator.stop:
+				c.sampleSlots(stop)
+			case <-stop:
 				return
 			}
 		}
 	}()
-
 	return nil
 }
 
-func (client *Client) StopRegulator() error {
-	client.mutex.Lock()
-	defer client.mutex.Unlock()
-
-	if !client.hasRegulator {
+func (c *Client) StopRegulator() error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.regulator == nil {
 		return ErrStopRegulator
 	}
-
-	client.regulator.stop <- 1
-	client.hasRegulator = false
-
+	close(c.regulator)
+	c.regulator = nil
+	for _, slot := range c.slotList {
+		slot.raw, slot.conn, slot.sub = nil, nil, nil
+	}
 	return nil
 }
 
-func (client *Client) regulatorUpdator(res *protocol.Message) {
-	if !client.hasRegulator {
-		return
+func (c *Client) sampleSlots(stop <-chan struct{}) {
+	c.mutex.Lock()
+	slots := make(map[string]*clientSlot, len(c.slotList))
+	for url, slot := range c.slotList {
+		if slot.raw != nil {
+			slots[url] = slot
+		}
 	}
-
-	if client.slotList == nil {
-		return
-	}
-	if _, ok := client.slotList[string(res.URL)]; ok {
-		client.slotList[string(res.URL)].hasData = true
-		client.slotList[string(res.URL)].raw = res
-	}
-}
-
-func (client *Client) regulatorHandler() {
-	if client.slotList == nil {
-		return
-	}
-	for _, v := range client.slotList {
-		if v.hasData {
-			v.hasData = false
-			v.handler(v.raw)
+	c.mutex.Unlock()
+	for url, slot := range slots {
+		c.mutex.Lock()
+		if c.regulator != stop {
+			c.mutex.Unlock()
+			return
+		}
+		msg := slot.raw
+		valid := msg != nil && c.slotList[url] == slot && c.current == slot.conn &&
+			slot.conn.subscription(url) == slot.sub
+		slot.raw, slot.conn, slot.sub = nil, nil, nil
+		c.mutex.Unlock()
+		if valid {
+			slot.handler(msg)
 		}
 	}
 }

@@ -1,102 +1,100 @@
 package server
 
 import (
-	"bytes"
 	"errors"
-	"io"
+	"fmt"
 	"log"
 	"net"
 	"runtime"
-	"strings"
 
+	"github.com/acoinfo/vsoa/internal/quickframe"
 	"github.com/acoinfo/vsoa/protocol"
 )
 
-// serveQuickListener serves the UDP listener of the VsoaServer.
-//
-// It takes an address string as a parameter and returns an error.
-func (s *Server) serveQuickListener(_ string) (err error) {
-	qAddrServer := (*net.UDPAddr)(s.ln.Addr().(*net.TCPAddr))
-	qln, err := net.ListenUDP("udp", qAddrServer)
+func openQuickListener(ln net.Listener) (*net.UDPConn, error) {
+	addr, err := net.ResolveUDPAddr("udp", ln.Addr().String())
 	if err != nil {
+		return nil, err
+	}
+	udp, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if err := udp.SetWriteBuffer(protocol.MaxQMessageLength); err != nil {
+		_ = udp.Close()
+		return nil, err
+	}
+	return udp, nil
+}
+
+func (s *Server) serveQuickListener(_ string) error {
+	s.mu.Lock()
+	ln := s.ln
+	if ln == nil || s.IsShutdown() {
+		s.mu.Unlock()
+		return ErrServerClosed
+	}
+	qln, err := openQuickListener(ln)
+	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
-	// Publish qln under s.mu: Server.Close reads it under the same lock.
-	s.mu.Lock()
 	s.qln = qln
 	s.mu.Unlock()
-	defer func() {
-		if qln != nil {
-			_ = qln.Close()
-		}
-	}()
+	return s.readQuick(qln)
+}
 
-	buf := make([]byte, 1024)
-
+func (s *Server) readQuick(qln *net.UDPConn) error {
+	defer qln.Close()
+	buf := make([]byte, protocol.MaxQMessageLength)
 	for {
 		n, addr, err := qln.ReadFromUDP(buf)
 		if err != nil {
-			if s.IsShutdown() || errors.Is(err, net.ErrClosed) ||
-				strings.Contains(err.Error(), "use of closed network connection") {
+			if errors.Is(err, net.ErrClosed) {
 				return ErrServerClosed
-			}
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
 			}
 			return err
 		}
-		if addr == nil {
+
+		s.mu.RLock()
+		uid := s.quickChannel[addr.String()]
+		cl := s.clients[uid]
+		active := s.qln == qln && cl != nil && cl.Active
+		s.mu.RUnlock()
+		if !active {
 			continue
 		}
 
-		qAddr := addr.String()
-		if clientUid, ok := s.quickChannel[qAddr]; ok {
-			if client, ok := s.clients[clientUid]; ok {
-				if client.Active {
-					req := protocol.NewMessage()
-					r := bytes.NewBuffer(buf[:n])
-					err = req.Decode(r)
-					if err != nil {
-						if errors.Is(err, io.EOF) {
-							if s.HandleServiceError == nil {
-								log.Printf("Vsoa client[%d] has closed this connection: %s", clientUid, qAddr)
-							}
-						}
-
-						if s.HandleServiceError != nil {
-							s.HandleServiceError(clientUid, err)
-						}
-						return err
-					}
-					go s.processOneQuickRequest(req, clientUid)
-				}
-			}
-		} else {
+		req, err := quickframe.Decode(buf[:n])
+		if err != nil {
+			s.reportClientError(uid, fmt.Errorf("invalid quick-channel frame: %w", err))
 			continue
 		}
+		go s.processOneQuickRequest(req, uid, cl, qln)
 	}
-
 }
 
-// processOneQuickRequest processes a single quick request.
-//
-// It takes in a req of type *protocol.Message and ClientUid of type uint32.
-// It does not return anything.
-func (s *Server) processOneQuickRequest(req *protocol.Message, _ uint32) {
+func (s *Server) processOneQuickRequest(req *protocol.Message, uid uint32, cl *client, qln *net.UDPConn) {
 	defer func() {
 		if r := recover(); r != nil {
-			buf := make([]byte, 1024)
-			buf = buf[:runtime.Stack(buf, true)]
-
-			log.Printf("failed to handle the request: %v, stacks: %s", r, buf)
+			buf := make([]byte, 64<<10)
+			log.Printf("VSOA: quick request handler panic: %v, stack:\n%s", r, buf[:runtime.Stack(buf, false)])
 		}
 	}()
 
-	res := protocol.NewMessage()
-
-	if sh, ok := s.routeMap["DATAGRAME."+string(req.URL)]; ok {
-		sh.handler(req, res)
-	} else if sh, ok := s.routeMap["DATAGRAME.DEFAULT"]; ok {
-		sh.handler(req, res)
+	s.mu.RLock()
+	active := s.qln == qln && s.clients[uid] == cl && cl.Active
+	s.mu.RUnlock()
+	if !active {
+		return
+	}
+	s.routerMapMu.RLock()
+	handler := s.routeMap["DATAGRAME."+string(req.URL)].handler
+	if handler == nil {
+		handler = s.routeMap["DATAGRAME.DEFAULT"].handler
+	}
+	s.routerMapMu.RUnlock()
+	if handler != nil {
+		handler(req, protocol.NewMessage())
 	}
 }
