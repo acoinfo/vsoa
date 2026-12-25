@@ -1,235 +1,81 @@
 package client
 
 import (
-	"context"
 	"errors"
-	"fmt"
-	"net"
-	"sync/atomic"
 	"time"
 
 	"github.com/acoinfo/vsoa/protocol"
 )
 
-// pingLoop runs a loop to send ping messages to the server and handle the responses.
-// If timeout counts lager than PingLost, it will try to reconnect the connection.
-func (client *Client) pingLoop() {
-	if client.option.PingInterval == 0 {
+func (c *Client) pingOptionsValid() bool {
+	return c.option.PingTimeout > 0 && c.option.PingInterval >= c.option.PingTimeout && c.option.PingLost > 0
+}
+
+func (c *Client) pingLoop(conn *connection) {
+	if c.option.PingInterval <= 0 {
 		return
 	}
-
-	if client.option.PingTurbo != 0 {
-		go client.pingTurboLoop()
+	if c.option.PingTurbo > 0 {
+		go c.pingTurboLoop(conn)
 	}
 
-	client.pingEchoLoop()
-}
-
-func (client *Client) pingOnce() {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(client.option.PingTimeout)*time.Second)
-	defer cancel()
-
-	req := protocol.NewMessage()
-	reply := protocol.NewMessage()
-	call := client.Go("", protocol.TypePingEcho, nil, req, reply, nil)
-
-	select {
-	case <-call.Done:
-		if call.Error != nil {
-			atomic.AddInt32(&client.pingTimeoutCount, 1)
-		} else {
-			atomic.StoreInt32(&client.pingTimeoutCount, 0)
-		}
-	case <-ctx.Done():
-		atomic.AddInt32(&client.pingTimeoutCount, 1)
-	}
-}
-
-func (client *Client) pingEchoLoop() {
-	ticker := time.NewTicker(time.Duration(client.option.PingInterval) * time.Second)
+	ticker := time.NewTicker(time.Duration(c.option.PingInterval) * time.Second)
 	defer ticker.Stop()
-
-	for range ticker.C {
-		if atomic.LoadInt32(&client.pingTimeoutCount) >= client.option.PingLost {
-			if client.option.OnDisconnect != nil {
-				client.option.OnDisconnect(client)
-			}
-
-			if client.option.AutoReconnect {
-				go client.reconnect()
-			}
-			return
-		}
-		client.pingOnce()
-	}
-}
-
-func (client *Client) pingTurboLoop() {
-	IntervalTime := time.Duration(client.option.PingTurbo) * time.Millisecond
-	ticker := time.NewTicker(IntervalTime)
-
-	// If Server / Client close conn, kill the pingLoop
-	for client.pingTimeoutCount < client.option.PingLost {
-		<-ticker.C
-
-		if len(client.pending) == 0 {
-			continue
-		}
-
-		req := protocol.NewMessage()
-		reply := protocol.NewMessage()
-		Call := client.Go("", protocol.TypeNoop, nil, req, reply, nil).Done
-		pingTimerOut := time.NewTimer(time.Millisecond * time.Duration(client.option.PingTurbo))
+	var misses int32
+	for {
 		select {
-		case <-Call:
-			pingTimerOut.Stop()
-		case <-pingTimerOut.C:
-			pingTimerOut.Stop()
-		}
-	}
-
-	ticker.Stop()
-}
-
-// Client send PingEcho message
-// Similar to RPC call
-// Internal use.
-func (client *Client) sendPingEcho(call *Call) {
-	client.mutex.Lock()
-	if client.shutdown || client.closing {
-		call.Error = ErrShutdown
-		client.mutex.Unlock()
-		call.done()
-		return
-	}
-
-	if client.option.PingInterval < client.option.PingTimeout || client.option.PingLost == 0 {
-		call.Error = ErrPingEcho
-		client.mutex.Unlock()
-		call.done()
-		return
-	}
-
-	if client.pending == nil {
-		client.pending = make(map[uint32]*Call)
-	}
-
-	seq := client.seq
-	client.seq++
-	client.pending[seq] = call
-
-	req := protocol.NewMessage()
-	req.SetMessageType(protocol.TypePingEcho)
-
-	// This means nothing.
-	req.SetMessageRpcMethod(protocol.RpcMethodGet)
-	req.SetSeqNo(seq)
-
-	req.URL = []byte(call.URL)
-	req.Param = *call.Param
-	req.Data = call.Data
-
-	tmp, err := req.Encode(protocol.ChannelNormal)
-	if err != nil {
-		call = client.pending[seq]
-		delete(client.pending, seq)
-		call.Error = err
-		client.mutex.Unlock()
-		call.done()
-		return
-	}
-	client.mutex.Unlock()
-
-	_, err = client.Conn.Write(tmp)
-
-	// TODO: add ping fault logic
-	if err != nil {
-		if e, ok := err.(*net.OpError); ok {
-			if e.Err != nil {
-				err = fmt.Errorf("net.OpError: %s", e.Err.Error())
-			} else {
-				err = errors.New("net.OpError")
+		case <-conn.done:
+			return
+		case <-ticker.C:
+			request := c.startCall("", protocol.TypePingEcho, nil, protocol.NewMessage(), nil, nil, conn, nil)
+			timer := time.NewTimer(time.Duration(c.option.PingTimeout) * time.Second)
+			select {
+			case <-conn.done:
+				timer.Stop()
+				return
+			case <-timer.C:
+				c.complete(request, nil, errors.New("VSOA: heartbeat timed out"))
+				<-request.call.Done
+			case <-request.call.Done:
+				timer.Stop()
 			}
-
+			if request.call.Error == nil {
+				misses = 0
+				continue
+			}
+			misses++
+			if misses >= c.option.PingLost {
+				c.connectionLost(conn, errors.New("VSOA: heartbeat lost"))
+				return
+			}
 		}
-		client.mutex.Lock()
-		client.pingTimeoutCount++
-		call = client.pending[seq]
-		delete(client.pending, seq)
-		client.mutex.Unlock()
-		if call != nil {
-			call.Error = err
-			call.done()
-		}
-		return
 	}
 }
 
-// Client send Noop message
-// Similar to RPC call but without no reply
-// Internal use.
-func (client *Client) sendNoop(call *Call) {
-	// no reply. call is complete.
-	defer call.done()
-
-	// Read closing/shutdown under the mutex: Close() writes them under the
-	// same mutex.
-	if client.isClosingOrShutdown() {
-		call.Error = ErrShutdown
-		return
-	}
-
-	if client.option.PingInterval < client.option.PingTimeout || client.option.PingLost == 0 {
-		call.Error = ErrPingEcho
-		return
-	}
-
-	client.mutex.Lock()
-	var tmpNoseq uint32
-	if client.noseq == 0 {
-		tmpNoseq = 1
-		client.noseq = 2
-	} else {
-		tmpNoseq = client.noseq
-		client.noseq = (client.noseq + 1) & 0xffff
-	}
-	tmpNoseq = tmpNoseq << 16
-	client.mutex.Unlock()
-
-	req := protocol.NewMessage()
-	req.SetMessageType(protocol.TypeNoop)
-
-	// This means nothing.
-	req.SetMessageRpcMethod(protocol.RpcMethodGet)
-	req.SetSeqNo(tmpNoseq)
-
-	req.URL = []byte(call.URL)
-	req.Param = *call.Param
-	req.Data = call.Data
-
-	tmp, err := req.Encode(protocol.ChannelNormal)
-	if err != nil {
-		call.Error = err
-		return
-	}
-
-	_, err = client.Conn.Write(tmp)
-
-	if err != nil {
-		if e, ok := err.(*net.OpError); ok {
-			if e.Err != nil {
-				err = fmt.Errorf("net.OpError: %s", e.Err.Error())
-			} else {
-				err = errors.New("net.OpError")
+func (c *Client) pingTurboLoop(conn *connection) {
+	interval := time.Duration(c.option.PingTurbo) * time.Millisecond
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var last *pendingCall
+	for {
+		select {
+		case <-conn.done:
+			return
+		case <-ticker.C:
+			if last != nil {
+				select {
+				case <-last.call.Done:
+					last = nil
+				default:
+					continue
+				}
 			}
-
+			c.mutex.Lock()
+			hasPending := len(conn.pending) != 0
+			c.mutex.Unlock()
+			if hasPending {
+				last = c.startCall("", protocol.TypeNoop, nil, protocol.NewMessage(), nil, nil, conn, nil)
+			}
 		}
-		client.mutex.Lock()
-		client.pingTimeoutCount++
-		client.mutex.Unlock()
-		if call != nil {
-			call.Error = err
-		}
-		return
 	}
 }

@@ -1,12 +1,11 @@
 package client
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"log"
 	"net"
 	"sync"
@@ -34,11 +33,11 @@ func (s strErr) IsServiceError() bool {
 }
 
 func defaultOnConnect(c *Client) {
-	log.Printf("Client %s connected to %s", c.Conn.RemoteAddr(), c.addr)
+	log.Printf("VSOA client connected (uid %d)", c.GetUid())
 }
 
-func defaultOnDisconnect(c *Client) {
-	log.Printf("Client %s disconnected from %s", c.Conn.RemoteAddr(), c.addr)
+func defaultOnDisconnect(_ *Client) {
+	log.Print("VSOA client disconnected")
 }
 
 // DefaultOption is a common option configuration for client.
@@ -123,36 +122,24 @@ type VsoaClient interface {
 
 // Client represents a VSOA client. (For NOW it's only RPC&ServInfo)
 type Client struct {
-	addr     string
+	option Option
+	mutex  sync.Mutex
+
 	position string
-	option   Option
+	cycle    *connectCycle
+	current  *connection
 	uid      uint32
-	connType string
-	Conn     net.Conn
-	r        *bufio.Reader
-	// Quick Datagram/Publish goes UDPs
+	shutdown bool
+	deleted  bool
+
+	Conn  net.Conn
 	QConn *net.UDPConn
-	qr    *bufio.Reader
 
-	// used for server publish
-	SubscribeList map[string]func(m *protocol.Message)
-
-	// used for server publish in lower sampling
-	slotList  map[string]*clientSlot
-	regulator regulator
-
-	mutex sync.Mutex // protects following
-
-	noseq            uint32
-	seq              uint32
-	pending          map[uint32]*Call
-	authed           bool  // if server authed this client
-	closing          bool  // user has called Close
-	shutdown         bool  // server has told us to stop
-	pingTimeoutCount int32 // for server ping echo logic
-	hasRegulator     bool  // for checking regulator is active
-
+	SubscribeList     map[string]func(m *protocol.Message)
 	ServerMessageChan chan<- *protocol.Message
+
+	slotList  map[string]*clientSlot
+	regulator chan struct{}
 }
 
 // NewClient returns a new Client with the option.
@@ -182,23 +169,12 @@ func NewClient(option Option) *Client {
 		option.OnDisconnect = DefaultOption.OnDisconnect
 	}
 
-	return &Client{
-		option:           option,
-		authed:           false,
-		pingTimeoutCount: 0,
-	}
-}
-
-func (c *Client) clearClient() {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	c.authed = false
-	c.closing = false
-	c.shutdown = false
-	c.pingTimeoutCount = 0
+	return &Client{option: option}
 }
 
 func (c *Client) GetUid() uint32 {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
 	return c.uid
 }
 
@@ -240,421 +216,289 @@ func (call *Call) done() {
 	}
 }
 
-// IsAuthed client is closing or not.
-func (client *Client) IsAuthed() bool {
-	client.mutex.Lock()
-	defer client.mutex.Unlock()
-	return client.authed
+// IsAuthed reports whether the client has completed the current handshake.
+func (c *Client) IsAuthed() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.current != nil
 }
 
-// IsClosing client is closing or not.
-func (client *Client) IsClosing() bool {
-	client.mutex.Lock()
-	defer client.mutex.Unlock()
-	return client.closing
+// IsClosing reports whether the client has been deleted.
+func (c *Client) IsClosing() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.deleted
 }
 
-// IsShutdown client is shutdown or not.
-func (client *Client) IsShutdown() bool {
-	client.mutex.Lock()
-	defer client.mutex.Unlock()
-	return client.shutdown
+// IsShutdown reports whether the client is shut down.
+func (c *Client) IsShutdown() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.shutdown
 }
 
-// Go invokes the function asynchronously. It returns the Call structure representing
-// the invocation. The done channel will signal when the call is complete by returning
-// the same Call object. If done is nil, Go will allocate a new channel.
-// If non-nil, done must be buffered or Go will deliberately crash.
-func (client *Client) Go(URL string, mt protocol.MessageType, flags any, req *protocol.Message, reply *protocol.Message, done chan *Call) *Call {
-	call := new(Call)
-	call.URL = URL // prase the URL when go func "send"
-
-	call.IsQuick = false
-	call.ServiceMethod = protocol.RpcMethodGet
-
-	switch t := flags.(type) {
-	case protocol.RpcMessageType:
-		if mt == protocol.TypeRPC {
-			call.ServiceMethod = t
-		}
-	case protocol.QuickChannelFlag:
-		if mt == protocol.TypeDatagram || mt == protocol.TypePublish {
-			// This is used for UDP Quick chennels
-			call.IsQuick = t
-		}
-	default:
-		// Do nothing
-	}
-
-	call.Param = &req.Param
-	call.Data = req.Data
-
-	call.Reply = reply
-	if done == nil {
-		done = make(chan *Call, 10) // buffered.
-	} else {
-		// If caller passes done != nil, it must arrange that
-		// done has enough buffer for the number of simultaneous
-		// RPCs that will be using that channel. If the channel
-		// is totally unbuffered, it's best not to run at all.
-		if cap(done) == 0 {
-			log.Panic("rpc: done channel is unbuffered")
-		}
-	}
-	call.Done = done
-
-	switch mt {
-	case protocol.TypeServInfo:
-		go client.sendSrvInfo(call) // Internal use mostly, But still user can call it,
-	case protocol.TypeRPC:
-		go client.sendRPC(call)
-	case protocol.TypeDatagram:
-		go client.sendSingle(call)
-	case protocol.TypeSubscribe:
-		go client.sendSubscribe(call, true)
-	case protocol.TypeUnsubscribe:
-		go client.sendSubscribe(call, false)
-	case protocol.TypeNoop:
-		go client.sendNoop(call)
-	case protocol.TypePingEcho:
-		go client.sendPingEcho(call)
-	default:
-		return call // We just return done
-	}
-
-	return call
+// Go invokes the function asynchronously. The same Call is delivered on Done.
+// A supplied Done channel must be buffered.
+func (c *Client) Go(url string, mt protocol.MessageType, flags any, req *protocol.Message, reply *protocol.Message, done chan *Call) *Call {
+	return c.startCall(url, mt, flags, req, reply, done, nil, nil).call
 }
 
 // Call invokes the named function, waits for it to complete, and returns its error status.
-func (client *Client) Call(URL string, mt protocol.MessageType, flags any, req *protocol.Message) (*protocol.Message, error) {
-	return client.call(URL, mt, flags, req)
+func (c *Client) Call(url string, mt protocol.MessageType, flags any, req *protocol.Message) (*protocol.Message, error) {
+	call := <-c.Go(url, mt, flags, req, protocol.NewMessage(), nil).Done
+	return call.Reply, call.Error
 }
 
-func (client *Client) call(URL string, mt protocol.MessageType, flags any, req *protocol.Message) (*protocol.Message, error) {
-	reply := protocol.NewMessage()
+type pendingCall struct {
+	call          *Call
+	conn          *connection
+	seq           uint32
+	previousWrite <-chan struct{}
+	written       chan struct{}
+	subscription  *subscriptionChange
+}
 
-	Done := client.Go(URL, mt, flags, req, reply, make(chan *Call, 1)).Done
+func (c *Client) startCall(url string, mt protocol.MessageType, flags any, msg *protocol.Message, reply *protocol.Message, done chan *Call, owner *connection, change *subscriptionChange) *pendingCall {
+	if done == nil {
+		done = make(chan *Call, 10)
+	} else if cap(done) == 0 {
+		log.Panic("rpc: done channel is unbuffered")
+	}
+	call := &Call{
+		URL: url, VsoaType: mt, ServiceMethod: protocol.RpcMethodGet,
+		Param: &msg.Param, Data: msg.Data, Reply: reply, Done: done,
+	}
+	if method, ok := flags.(protocol.RpcMessageType); ok && mt == protocol.TypeRPC {
+		call.ServiceMethod = method
+	}
+	if quick, ok := flags.(protocol.QuickChannelFlag); ok && mt == protocol.TypeDatagram {
+		call.IsQuick = quick
+	}
+
+	request := &pendingCall{call: call, subscription: change}
+	var frame []byte
+	var tracked bool
+	c.mutex.Lock()
+	conn := c.current
+	switch {
+	case c.shutdown || (owner != nil && owner != conn):
+		call.Error = ErrShutdown
+	case conn == nil:
+		call.Error = ErrUnAuthed
+	case (mt == protocol.TypePingEcho || mt == protocol.TypeNoop) && !c.pingOptionsValid():
+		call.Error = ErrPingEcho
+	default:
+		request.conn = conn
+		switch mt {
+		case protocol.TypeRPC, protocol.TypeSubscribe, protocol.TypeUnsubscribe, protocol.TypePingEcho, protocol.TypeServInfo:
+			for conn.pending[conn.seq] != nil {
+				conn.seq++
+			}
+			request.seq = conn.seq
+			conn.seq++
+			tracked = true
+		case protocol.TypeNoop:
+			request.seq = conn.noseq << 16
+			conn.noseq = conn.noseq%65535 + 1
+		case protocol.TypeDatagram:
+			if call.IsQuick {
+				request.seq = conn.uid
+			}
+		default:
+			call.Error = ErrUnsupportedCodec
+		}
+		if call.Error == nil {
+			frame, call.Error = c.encodeRequest(request)
+			if call.Error == nil && tracked {
+				if mt == protocol.TypeSubscribe || mt == protocol.TypeUnsubscribe {
+					request.previousWrite = conn.lastSubscriptionWrite
+					request.written = make(chan struct{})
+					conn.lastSubscriptionWrite = request.written
+				}
+				if change != nil {
+					c.trackSubscription(conn, change)
+				}
+				conn.pending[request.seq] = request
+			}
+		}
+	}
+	quick, rejected := call.IsQuick, call.Error != nil
+	c.mutex.Unlock()
+
+	if rejected {
+		call.done()
+		return request
+	}
+	go c.send(request, frame, quick, tracked)
+	return request
+}
+
+func (c *Client) encodeRequest(request *pendingCall) ([]byte, error) {
+	call := request.call
+	req := protocol.NewMessage()
+	if call.VsoaType == protocol.TypeServInfo {
+		c.servInfoRequest(req, request.conn.quick)
+	} else {
+		req.SetMessageType(call.VsoaType)
+		if call.VsoaType != protocol.TypeDatagram {
+			req.SetMessageRpcMethod(call.ServiceMethod)
+		}
+		req.URL = []byte(call.URL)
+		req.Param, req.Data = *call.Param, call.Data
+	}
+	req.SetSeqNo(request.seq)
+	return req.Encode(call.IsQuick)
+}
+
+func (c *Client) send(request *pendingCall, frame []byte, quick protocol.QuickChannelFlag, tracked bool) {
+	conn := request.conn
+	if request.written != nil {
+		defer close(request.written)
+		if request.previousWrite != nil {
+			select {
+			case <-request.previousWrite:
+			case <-conn.done:
+				return
+			}
+		}
+		select {
+		case <-conn.done:
+			return
+		default:
+		}
+	}
 	var err error
-
-	call := <-Done
-	err = call.Error
-	reply = call.Reply
-
-	return reply, err
-}
-
-// Client send SrvInfo message
-// Internal use for handshake with server.
-func (client *Client) sendSrvInfo(call *Call) {
-	// Register this call.
-	client.mutex.Lock()
-	if client.shutdown || client.closing {
-		call.Error = ErrShutdown
-		client.mutex.Unlock()
-		call.done()
-		return
-	}
-
-	if client.pending == nil {
-		client.pending = make(map[uint32]*Call)
-	}
-
-	m := &protocol.ServInfoReqParam{
-		Password:     client.option.Password,
-		PingInterval: client.option.PingInterval,
-		PingTimeout:  client.option.PingTimeout,
-		PingLost:     client.option.PingLost,
-	}
-
-	seq := client.seq
-	client.seq++
-	client.pending[seq] = call
-
-	req := protocol.NewMessage()
-	if client.QConn == nil {
-		// It should not be here
-		m.NewMessage(req, "127.0.0.1:60000")
+	if quick {
+		_, err = conn.quick.Write(frame)
 	} else {
-		m.NewMessage(req, client.QConn.LocalAddr().String())
+		conn.write.Lock()
+		err = writeFrame(conn.tcp, frame)
+		conn.write.Unlock()
 	}
-	req.SetSeqNo(seq)
-
-	tmp, err := req.Encode(protocol.ChannelNormal)
-	if err != nil {
-		call = client.pending[seq]
-		delete(client.pending, seq)
-		call.Error = err
-		client.mutex.Unlock()
-		call.done()
-		return
+	if !tracked {
+		request.call.Error = err
+		request.call.done()
+	} else if err != nil {
+		c.complete(request, nil, err)
 	}
-	client.mutex.Unlock()
-
-	_, err = client.Conn.Write(tmp)
-
-	if err != nil {
-		if e, ok := err.(*net.OpError); ok {
-			if e.Err != nil {
-				err = fmt.Errorf("net.OpError: %s", e.Err.Error())
-			} else {
-				err = errors.New("net.OpError")
-			}
-
-		}
-		client.mutex.Lock()
-		call = client.pending[seq]
-		delete(client.pending, seq)
-		client.mutex.Unlock()
-		if call != nil {
-			call.Error = err
-			call.done()
-		}
-		return
-	}
-	// We don't done the Call, util we get Server Input
-}
-
-// Client send RPC message
-func (client *Client) sendRPC(call *Call) {
-	// If it's RPC call Register this call.
-	client.mutex.Lock()
-	if client.shutdown || client.closing {
-		call.Error = ErrShutdown
-		client.mutex.Unlock()
-		call.done()
-		return
-	}
-
-	if client.pending == nil {
-		client.pending = make(map[uint32]*Call)
-	}
-
-	seq := client.seq
-	client.seq++
-	client.pending[seq] = call
-
-	req := protocol.NewMessage()
-	req.SetMessageType(protocol.TypeRPC)
-	req.SetMessageRpcMethod(call.ServiceMethod)
-	req.SetSeqNo(seq)
-
-	req.URL = []byte(call.URL)
-	req.Param = *call.Param
-	req.Data = call.Data
-
-	tmp, err := req.Encode(protocol.ChannelNormal)
-	if err != nil {
-		call = client.pending[seq]
-		delete(client.pending, seq)
-		call.Error = err
-		client.mutex.Unlock()
-		call.done()
-		return
-	}
-	client.mutex.Unlock()
-
-	_, err = client.Conn.Write(tmp)
-
-	if err != nil {
-		if e, ok := err.(*net.OpError); ok {
-			if e.Err != nil {
-				err = fmt.Errorf("net.OpError: %s", e.Err.Error())
-			} else {
-				err = errors.New("net.OpError")
-			}
-
-		}
-		client.mutex.Lock()
-		call = client.pending[seq]
-		delete(client.pending, seq)
-		client.mutex.Unlock()
-		if call != nil {
-			call.Error = err
-			call.done()
-		}
-		return
+	if err != nil && !quick {
+		c.connectionLost(conn, err)
 	}
 }
 
-// Client send Datagram(TCP/UDP) message
-func (client *Client) sendSingle(call *Call) {
-	// If it's Datagram call Set header's seq always be zero
-	client.mutex.Lock()
-	if client.shutdown || client.closing {
-		call.Error = ErrShutdown
-		client.mutex.Unlock()
-		call.done()
+func writeFrame(conn net.Conn, frame []byte) error {
+	n, err := conn.Write(frame)
+	if err == nil && n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func (c *Client) complete(request *pendingCall, reply *protocol.Message, err error) {
+	c.mutex.Lock()
+	conn := request.conn
+	if conn == nil || conn.pending[request.seq] != request {
+		c.mutex.Unlock()
 		return
 	}
+	c.finishLocked(conn, request, reply, err)
+	c.mutex.Unlock()
+}
 
-	req := protocol.NewMessage()
-	req.SetMessageType(protocol.TypeDatagram)
-	if call.IsQuick {
-		// This is Quick channel specific
-		req.SetSeqNo(client.uid)
-	} else {
-		req.SetSeqNo(0)
-	}
-
-	req.URL = []byte(call.URL)
-	req.Param = *call.Param
-	req.Data = call.Data
-
-	tmp, err := req.Encode(call.IsQuick)
-	if err != nil {
-		call.Error = err
-		client.mutex.Unlock()
-		call.done()
-		return
-	}
-	client.mutex.Unlock()
-
-	if call.IsQuick {
-		_, err = client.QConn.Write(tmp)
-	} else {
-		_, err = client.Conn.Write(tmp)
-	}
-
-	if err != nil {
-		if e, ok := err.(*net.OpError); ok {
-			if e.Err != nil {
-				err = fmt.Errorf("net.OpError: %s", e.Err.Error())
-			} else {
-				err = errors.New("net.OpError")
-			}
-
+func (c *Client) finishLocked(conn *connection, request *pendingCall, reply *protocol.Message, err error) {
+	delete(conn.pending, request.seq)
+	call := request.call
+	if reply != nil {
+		call.Reply = reply
+		if reply.StatusType() != protocol.StatusSuccess {
+			err = strErr(reply.StatusTypeText())
 		}
-		if call != nil {
-			call.Error = err
-			call.done()
-		}
-		return
 	}
-
-	// Datagram don't have respond
+	if request.subscription != nil && c.current == conn {
+		c.finishSubscription(conn, request.subscription, reply != nil && err == nil)
+	}
+	call.Error = err
 	call.done()
 }
 
-func (client *Client) handleServerRequest(msg *protocol.Message) {
+func (c *Client) handleServerRequest(conn *connection, msg *protocol.Message) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.current != conn {
+		return
+	}
+	c.notifyServerMessageLocked(msg)
+}
+
+func (c *Client) notifyServerMessageLocked(msg *protocol.Message) {
+	ch := c.ServerMessageChan
+	if ch == nil {
+		return
+	}
+	// The caller owns the channel and can close it independently.
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("ServerMessageChan may be closed so client remove it. Please add it again if you want to handle server requests. error is %v", r)
-			client.ServerMessageChan = nil
+			log.Printf("VSOA: client message channel closed: %v", r)
+			c.ServerMessageChan = nil
 		}
 	}()
-
-	serverMessageChan := client.ServerMessageChan
-	if serverMessageChan != nil {
-		select {
-		case serverMessageChan <- msg:
-		default:
-			log.Panicf("ServerMessageChan may be full so the server request %d has been dropped", msg.SeqNo())
-		}
+	select {
+	case ch <- msg:
+	default:
+		log.Printf("VSOA: client message channel full, dropped sequence %d", msg.SeqNo())
 	}
 }
 
-// reconnect attempts to reconnect to the server when connection is lost
-func (client *Client) reconnect() {
-	log.Println("Start to reconnect to server...")
-	for {
-		client.Close()
-		client.clearClient()
-
-		client.mutex.Lock()
-		autoReconnect := client.option.AutoReconnect
-		client.mutex.Unlock()
-
-		if !autoReconnect {
-			return
-		}
-
-		_, err := client.connectOnce(client.connType, client.addr)
-		if err == nil {
-			log.Println("Reconnected successfully.")
-			return
-		}
-		time.Sleep(client.option.ReconnectInterval)
-	}
-}
-
-// Close calls the underlying connection's Close method. If the connection is already
-// shutting down, ErrShutdown is returned.
-func (client *Client) Close() error {
-	client.mutex.Lock()
-
-	for seq, call := range client.pending {
-		delete(client.pending, seq)
-		if call != nil {
-			call.Error = ErrShutdown
-			call.done()
-		}
-	}
-
-	var err error
-	if client.closing || client.shutdown {
-		client.mutex.Unlock()
+// Close stops the current connection cycle. A later Connect can start a new one.
+func (c *Client) Close() error {
+	c.mutex.Lock()
+	if c.cycle == nil && c.shutdown {
+		c.mutex.Unlock()
 		return ErrShutdown
 	}
-
-	client.closing = true
-
-	if client.QConn != nil {
-		client.QConn.Close()
-	}
-	if client.Conn != nil {
-		err = client.Conn.Close()
-	}
-
-	client.closing = false
-	client.shutdown = true
-
-	client.mutex.Unlock()
-
-	return err
+	conn := c.stopLocked()
+	c.mutex.Unlock()
+	return conn.close()
 }
 
-// Delete completely removes the client, closing all connections and cleaning up resources.
-// Unlike Close(), it ensures no reconnection attempts will be made.
-func (client *Client) Delete() error {
-	client.mutex.Lock()
-	defer client.mutex.Unlock()
-
-	// Disable auto-reconnect to prevent any reconnection attempts
-	client.option.AutoReconnect = false
-
-	// Mark as closing to prevent any further operations
-	client.closing = true
-	client.shutdown = true
-
-	// Clean up pending calls
-	for seq, call := range client.pending {
-		delete(client.pending, seq)
-		if call != nil {
-			call.Error = ErrShutdown
-			call.done()
-		}
+// Delete permanently stops the client and releases its subscriptions and regulator.
+func (c *Client) Delete() error {
+	c.mutex.Lock()
+	c.deleted = true
+	conn := c.stopLocked()
+	c.SubscribeList = nil
+	c.slotList = nil
+	c.ServerMessageChan = nil
+	if c.regulator != nil {
+		close(c.regulator)
+		c.regulator = nil
 	}
+	c.mutex.Unlock()
+	return conn.close()
+}
 
-	// Close connections
-	var err error
-	if client.QConn != nil {
-		if cerr := client.QConn.Close(); cerr != nil {
-			err = cerr
-		}
+func (c *Client) stopLocked() *connection {
+	if c.cycle != nil {
+		c.cycle.cancel()
+		c.cycle = nil
 	}
-	if client.Conn != nil {
-		if cerr := client.Conn.Close(); cerr != nil && err == nil {
-			err = cerr
-		}
+	c.shutdown = true
+	conn := c.current
+	if conn != nil {
+		c.detachLocked(conn)
 	}
+	return conn
+}
 
-	// Clear all states
-	client.authed = false
-	client.pingTimeoutCount = 0
-	client.pending = nil
-	client.SubscribeList = nil
-	client.slotList = nil
-	client.ServerMessageChan = nil
-
-	return err
+func (c *Client) detachLocked(conn *connection) {
+	c.current = nil
+	c.Conn, c.QConn, c.uid = nil, nil, 0
+	close(conn.done)
+	conn.subscriptionChanges = nil
+	for _, request := range conn.pending {
+		c.finishLocked(conn, request, nil, ErrShutdown)
+	}
+	for _, slot := range c.slotList {
+		slot.raw, slot.conn, slot.sub = nil, nil, nil
+	}
 }

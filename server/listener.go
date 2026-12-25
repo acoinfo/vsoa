@@ -4,9 +4,13 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"sync"
 )
 
-var makeListeners = make(map[string]MakeListener)
+var (
+	makeListenersMu sync.RWMutex
+	makeListeners   = make(map[string]MakeListener)
+)
 
 func init() {
 	makeListeners["tcp"] = tcpMakeListener("tcp")
@@ -16,6 +20,8 @@ func init() {
 
 // RegisterMakeListener registers a MakeListener for network.
 func RegisterMakeListener(network string, ml MakeListener) {
+	makeListenersMu.Lock()
+	defer makeListenersMu.Unlock()
 	makeListeners[network] = ml
 }
 
@@ -23,7 +29,9 @@ func RegisterMakeListener(network string, ml MakeListener) {
 type MakeListener func(s *Server, address string) (ln net.Listener, err error)
 
 func (s *Server) makeListener(network, address string) (ln net.Listener, err error) {
+	makeListenersMu.RLock()
 	ml := makeListeners[network]
+	makeListenersMu.RUnlock()
 	if ml == nil {
 		return nil, fmt.Errorf("can not make listener for %s", network)
 	}
